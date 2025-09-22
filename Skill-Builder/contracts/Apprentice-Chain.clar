@@ -18,6 +18,7 @@
 (define-constant ERR-UNAUTHORIZED-ACCESS (err u403))
 (define-constant ERR-PROGRAM-ALREADY-COMPLETED (err u409))
 (define-constant ERR-INVALID-RATING (err u400))
+(define-constant ERR-INVALID-INPUT (err u400))
 
 ;; Contract owner for administrative functions
 (define-constant CONTRACT-OWNER tx-sender)
@@ -37,6 +38,16 @@
 (define-constant ENROLLMENT-ACTIVE u2)
 (define-constant ENROLLMENT-COMPLETED u3)
 (define-constant ENROLLMENT-DROPPED u4)
+
+;; Maximum limits for validation
+(define-constant MAX-PROGRAM-ID u1000000)
+(define-constant MAX-MILESTONE-ID u1000000)
+(define-constant MAX-DURATION-WEEKS u104) ;; 2 years max
+(define-constant MAX-APPRENTICES u1000)
+(define-constant MAX-PRICE-PER-WEEK u1000000000) ;; 1B microSTX
+(define-constant MAX-REWARD-AMOUNT u100000000) ;; 100M microSTX
+(define-constant MIN-TITLE-LENGTH u1)
+(define-constant MIN-DESCRIPTION-LENGTH u10)
 
 ;; Data structure for mentorship programs
 ;; Contains all program details including mentor, pricing, capacity, and metadata
@@ -117,6 +128,51 @@
 (define-data-var total-programs-created uint u0)
 (define-data-var platform-earnings uint u0)
 
+;; Input validation helper functions
+(define-private (is-valid-string (str (string-ascii 100)))
+    (> (len str) u0)
+)
+
+(define-private (is-valid-long-string (str (string-ascii 500)))
+    (>= (len str) MIN-DESCRIPTION-LENGTH)
+)
+
+(define-private (is-valid-medium-string (str (string-ascii 300)))
+    (> (len str) u0)
+)
+
+(define-private (is-valid-program-id (program-id uint))
+    (and (> program-id u0) (<= program-id MAX-PROGRAM-ID))
+)
+
+(define-private (is-valid-milestone-id (milestone-id uint))
+    (and (> milestone-id u0) (<= milestone-id MAX-MILESTONE-ID))
+)
+
+(define-private (validate-skills-list (skills (list 10 (string-ascii 50))))
+    (let (
+        (valid-skills (filter is-valid-skill skills))
+    )
+    (is-eq (len skills) (len valid-skills))
+    )
+)
+
+(define-private (is-valid-skill (skill (string-ascii 50)))
+    (> (len skill) u0)
+)
+
+(define-private (is-enrolled-apprentice (program-id uint) (apprentice principal))
+    (is-some (map-get? enrollments { program-id: program-id, apprentice: apprentice }))
+)
+
+;; Helper function to validate that an apprentice is legitimately enrolled and active
+(define-private (validate-active-apprentice (program-id uint) (apprentice principal))
+    (match (map-get? enrollments { program-id: program-id, apprentice: apprentice })
+        enrollment (is-eq (get status enrollment) ENROLLMENT-ACTIVE)
+        false
+    )
+)
+
 ;; Creates a new mentorship program with specified parameters
 ;; Mentors can set up programs with custom pricing, duration, and capacity
 (define-public (create-program 
@@ -130,9 +186,13 @@
         (program-id (var-get next-program-id))
         (total-price (* duration-weeks price-per-week))
     )
-    (asserts! (> duration-weeks u0) ERR-INVALID-DURATION)
-    (asserts! (> max-apprentices u0) ERR-INVALID-PAYMENT)
-    (asserts! (> price-per-week u0) ERR-INVALID-PAYMENT)
+    ;; Input validation
+    (asserts! (is-valid-string title) ERR-INVALID-INPUT)
+    (asserts! (is-valid-long-string description) ERR-INVALID-INPUT)
+    (asserts! (and (> duration-weeks u0) (<= duration-weeks MAX-DURATION-WEEKS)) ERR-INVALID-DURATION)
+    (asserts! (and (> max-apprentices u0) (<= max-apprentices MAX-APPRENTICES)) ERR-INVALID-INPUT)
+    (asserts! (and (> price-per-week u0) (<= price-per-week MAX-PRICE-PER-WEEK)) ERR-INVALID-PAYMENT)
+    (asserts! (validate-skills-list skills) ERR-INVALID-INPUT)
     
     (map-set programs 
         { program-id: program-id }
@@ -168,6 +228,8 @@
         (platform-fee-amount (/ (* total-cost PLATFORM-FEE) BASIS-POINTS))
         (mentor-payment (- total-cost platform-fee-amount))
     )
+    ;; Input validation
+    (asserts! (is-valid-program-id program-id) ERR-INVALID-INPUT)
     (asserts! (is-eq (get status program) STATUS-ACTIVE) ERR-PROGRAM-INACTIVE)
     (asserts! (< (get current-apprentices program) (get max-apprentices program)) ERR-PROGRAM-FULL)
     (asserts! (is-none (map-get? enrollments { program-id: program-id, apprentice: tx-sender })) ERR-ALREADY-EXISTS)
@@ -213,8 +275,18 @@
     (week uint)
     (reward-amount uint))
     (let (
-        (program (unwrap! (map-get? programs { program-id: program-id }) ERR-PROGRAM-NOT-FOUND))
         (milestone-id (var-get next-milestone-id))
+    )
+    ;; Input validation first
+    (asserts! (and (> program-id u0) (<= program-id MAX-PROGRAM-ID)) ERR-INVALID-INPUT)
+    (asserts! (is-valid-string title) ERR-INVALID-INPUT)
+    (asserts! (is-valid-medium-string description) ERR-INVALID-INPUT)
+    (asserts! (<= reward-amount MAX-REWARD-AMOUNT) ERR-INVALID-PAYMENT)
+    (asserts! (and (> week u0) (<= week MAX-DURATION-WEEKS)) ERR-INVALID-DURATION)
+    
+    ;; Now safe to use validated inputs
+    (let (
+        (program (unwrap! (map-get? programs { program-id: program-id }) ERR-PROGRAM-NOT-FOUND))
     )
     (asserts! (is-eq (get mentor program) tx-sender) ERR-NOT-AUTHORIZED)
     (asserts! (<= week (get duration-weeks program)) ERR-INVALID-DURATION)
@@ -234,17 +306,25 @@
     
     (var-set next-milestone-id (+ milestone-id u1))
     (ok milestone-id)
-    )
+    ))
 )
 
 ;; Allows mentors to mark milestones as completed for apprentices
 ;; Triggers reward payments and progress tracking
 (define-public (complete-milestone (program-id uint) (milestone-id uint) (apprentice principal))
+    (begin
+    ;; Input validation first
+    (asserts! (and (> program-id u0) (<= program-id MAX-PROGRAM-ID)) ERR-INVALID-INPUT)
+    (asserts! (and (> milestone-id u0) (<= milestone-id MAX-MILESTONE-ID)) ERR-INVALID-INPUT)
+    
+    ;; Critical validation: Verify apprentice is actively enrolled BEFORE using in any operations
+    (asserts! (validate-active-apprentice program-id apprentice) ERR-ENROLLMENT-NOT-FOUND)
+    
+    ;; Now safe to use validated inputs since apprentice is confirmed to be legitimate
     (let (
         (program (unwrap! (map-get? programs { program-id: program-id }) ERR-PROGRAM-NOT-FOUND))
         (milestone (unwrap! (map-get? milestones { program-id: program-id, milestone-id: milestone-id }) ERR-MILESTONE-NOT-FOUND))
         (enrollment (unwrap! (map-get? enrollments { program-id: program-id, apprentice: apprentice }) ERR-ENROLLMENT-NOT-FOUND))
-        (reward-amount (get reward-amount milestone))
     )
     (asserts! (is-eq (get mentor program) tx-sender) ERR-NOT-AUTHORIZED)
     (asserts! (not (get is-completed milestone)) ERR-MILESTONE-ALREADY-COMPLETED)
@@ -260,7 +340,7 @@
         })
     )
     
-    ;; Update apprentice progress
+    ;; Update apprentice progress (now safe since apprentice is validated)
     (map-set enrollments
         { program-id: program-id, apprentice: apprentice }
         (merge enrollment {
@@ -268,13 +348,28 @@
         })
     )
     
-    ;; Transfer milestone reward if specified
-    (if (> reward-amount u0)
-        (try! (as-contract (stx-transfer? reward-amount tx-sender apprentice)))
-        true
-    )
-    
     (ok true)
+    ))
+)
+
+;; Allows apprentices to claim milestone rewards after completion
+(define-public (claim-milestone-reward (program-id uint) (milestone-id uint))
+    (let (
+        (milestone (unwrap! (map-get? milestones { program-id: program-id, milestone-id: milestone-id }) ERR-MILESTONE-NOT-FOUND))
+        (enrollment (unwrap! (map-get? enrollments { program-id: program-id, apprentice: tx-sender }) ERR-ENROLLMENT-NOT-FOUND))
+        (reward-amount (get reward-amount milestone))
+    )
+    ;; Input validation
+    (asserts! (and (> program-id u0) (<= program-id MAX-PROGRAM-ID)) ERR-INVALID-INPUT)
+    (asserts! (and (> milestone-id u0) (<= milestone-id MAX-MILESTONE-ID)) ERR-INVALID-INPUT)
+    (asserts! (get is-completed milestone) ERR-INVALID-STATUS)
+    (asserts! (is-eq (unwrap! (get completed-by milestone) ERR-NOT-AUTHORIZED) tx-sender) ERR-NOT-AUTHORIZED)
+    (asserts! (> reward-amount u0) ERR-INVALID-PAYMENT)
+    
+    ;; Transfer reward to apprentice (using tx-sender which is validated)
+    (try! (as-contract (stx-transfer? reward-amount tx-sender tx-sender)))
+    
+    (ok reward-amount)
     )
 )
 
@@ -285,6 +380,8 @@
         (program (unwrap! (map-get? programs { program-id: program-id }) ERR-PROGRAM-NOT-FOUND))
         (enrollment (unwrap! (map-get? enrollments { program-id: program-id, apprentice: tx-sender }) ERR-ENROLLMENT-NOT-FOUND))
     )
+    ;; Input validation
+    (asserts! (is-valid-program-id program-id) ERR-INVALID-INPUT)
     (asserts! (is-eq (get status enrollment) ENROLLMENT-ACTIVE) ERR-INVALID-STATUS)
     (asserts! (>= (get weeks-completed enrollment) (get duration-weeks program)) ERR-INVALID-STATUS)
     
@@ -313,7 +410,10 @@
         (new-total-ratings (+ total-ratings u1))
         (new-average-rating (/ (+ (* current-rating total-ratings) rating) new-total-ratings))
     )
+    ;; Input validation
+    (asserts! (is-valid-program-id program-id) ERR-INVALID-INPUT)
     (asserts! (and (>= rating u1) (<= rating u5)) ERR-INVALID-RATING)
+    (asserts! (> (len comment) u0) ERR-INVALID-INPUT)
     (asserts! (or 
         (and (not is-mentor) (is-eq (get status enrollment) ENROLLMENT-COMPLETED))
         is-mentor
@@ -352,6 +452,8 @@
     (let (
         (program (unwrap! (map-get? programs { program-id: program-id }) ERR-PROGRAM-NOT-FOUND))
     )
+    ;; Input validation
+    (asserts! (is-valid-program-id program-id) ERR-INVALID-INPUT)
     (asserts! (is-eq (get mentor program) tx-sender) ERR-NOT-AUTHORIZED)
     (asserts! (or (is-eq new-status STATUS-ACTIVE) 
                   (is-eq new-status STATUS-PAUSED) 
